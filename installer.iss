@@ -1,7 +1,7 @@
 ; Inno Setup script for Accessible Video Editor
 [Setup]
 AppName=Accessible Video Editor
-AppVersion=1.1.0
+AppVersion=1.1.1
 AppPublisher=Accessible Video Editor
 DefaultDirName={autopf}\Accessible Video Editor
 DefaultGroupName=Accessible Video Editor

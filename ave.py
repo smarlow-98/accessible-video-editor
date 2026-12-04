@@ -33,7 +33,7 @@ except ImportError:
     raise
 
 APP_NAME = "Accessible Video Editor"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 PROJECT_EXT = ".avep"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".heic"}
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -161,6 +161,26 @@ def _popen_kwargs():
     if os.name == "nt":
         kw["creationflags"] = CREATE_NO_WINDOW
     return kw
+
+
+_VERSION_CACHE = {}
+
+
+def ffmpeg_version(ffmpeg):
+    """Returns FFmpeg's version as a tuple such as (8, 0). Unknown builds count as new."""
+    if ffmpeg in _VERSION_CACHE:
+        return _VERSION_CACHE[ffmpeg]
+    ver = (99, 0)
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-version"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", **_popen_kwargs())
+        m = re.search(r"ffmpeg version n?(\d+)\.(\d+)", r.stdout or "")
+        if m:
+            ver = (int(m.group(1)), int(m.group(2)))
+    except Exception:
+        pass
+    _VERSION_CACHE[ffmpeg] = ver
+    return ver
 
 
 def probe_media(ffmpeg, path):
@@ -430,12 +450,19 @@ def build_render_command(ffmpeg, project, out_path, width, height, fps, crf,
 
     graph = ";".join(filters)
     args = [ffmpeg, "-y", "-hide_banner", "-nostdin"] + inputs
-    if len(graph) > 6000 and script_dir:
-        # Long projects can go past the Windows command-line limit.
+    cmd_len = sum(len(a) + 3 for a in args) + len(graph)
+    if cmd_len > 24000 and script_dir:
+        # Very long projects can go past the Windows command-line limit (32,767
+        # characters), so the instructions go in a file instead. FFmpeg 7.1 and
+        # newer read it with "-/filter_complex"; older versions use
+        # "-filter_complex_script", which FFmpeg 8 removed.
         script = os.path.join(script_dir, "filter_graph.txt")
         with open(script, "w", encoding="utf-8") as f:
             f.write(graph)
-        args += ["-filter_complex_script", script]
+        if ffmpeg_version(ffmpeg) >= (7, 1):
+            args += ["-/filter_complex", script]
+        else:
+            args += ["-filter_complex_script", script]
     else:
         args += ["-filter_complex", graph]
     args += ["-map", "[vout]", "-map", aout,
