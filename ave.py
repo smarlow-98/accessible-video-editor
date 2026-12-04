@@ -33,7 +33,7 @@ except ImportError:
     raise
 
 APP_NAME = "Accessible Video Editor"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 PROJECT_EXT = ".avep"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".heic"}
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -339,8 +339,54 @@ def output_size(project, settings_index):
     return 1920, 1080
 
 
+def audio_item_parts(a, total):
+    """Input arguments and filter chain for one audio-track item, or None if it falls
+    outside the video. The chain starts with {IN}, which is replaced by the input label."""
+    start = float(a.get("start", 0))
+    if start >= total - 0.05:
+        return None
+    avail = total - start
+    if a.get("loop"):
+        inp = ["-stream_loop", "-1", "-i", a["path"]]
+        L = avail
+    else:
+        L = min(clip_len(a), avail)
+        if L < 0.05:
+            return None
+        inp = ["-ss", f"{a['in']:.3f}", "-t", f"{L:.3f}", "-i", a["path"]]
+    vol = max(0, int(a.get("volume", 100))) / 100.0
+    ch = ("{IN}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+          f"volume={vol:.3f},atrim=0:{L:.3f},asetpts=PTS-STARTPTS")
+    fi = min(float(a.get("fade_in", 0) or 0), L / 2)
+    fo = min(float(a.get("fade_out", 0) or 0), L / 2)
+    if fi > 0:
+        ch += f",afade=t=in:st=0:d={fi:.3f}"
+    if fo > 0:
+        ch += f",afade=t=out:st={L - fo:.3f}:d={fo:.3f}"
+    if start > 0:
+        ch += f",adelay=delays={int(round(start * 1000))}:all=1"
+    return inp, ch
+
+
+def graph_args(ffmpeg, graph, base_args, script_dir, script_name):
+    """Passes the filter graph on the command line, or in a file when it would
+    go past the Windows command-line limit (32,767 characters). FFmpeg 7.1 and
+    newer read the file with "-/filter_complex"; older versions use
+    "-filter_complex_script", which FFmpeg 8 removed."""
+    cmd_len = sum(len(a) + 3 for a in base_args) + len(graph)
+    if cmd_len > 24000 and script_dir:
+        script = os.path.join(script_dir, script_name)
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(graph)
+        if ffmpeg_version(ffmpeg) >= (7, 1):
+            return ["-/filter_complex", script]
+        return ["-filter_complex_script", script]
+    return ["-filter_complex", graph]
+
+
 def build_render_command(ffmpeg, project, out_path, width, height, fps, crf,
-                         preset, render_png, script_dir=None):
+                         preset, render_png, script_dir=None, include_audio_track=True,
+                         intermediate=False, script_name="filter_graph.txt"):
     """Builds the FFmpeg command for the whole project.
 
     render_png(kind, clip, W, H) must return the path of a PNG for 'title'
@@ -361,19 +407,22 @@ def build_render_command(ffmpeg, project, out_path, width, height, fps, crf,
     total = 0.0
     seg = 0
     for i, c in enumerate(clips):
-        L = clip_len(c)
-        if L < 0.05:
+        if clip_len(c) < 0.05:
             raise ValueError(f"Clip {i + 1} is too short (less than a twentieth of a second).")
+        # Every clip is a whole number of frames, and its sound is cut to exactly that
+        # length, so picture and sound never drift apart however many clips there are.
+        L = max(1, round(clip_len(c) * fps)) / fps
+        Lin = L + 0.25  # read a little extra so the last frame is always there
         asrc = None
         if c["type"] == "video":
-            vi = add_input(["-ss", f"{c['in']:.3f}", "-t", f"{L:.3f}", "-i", c["path"]])
+            vi = add_input(["-ss", f"{c['in']:.3f}", "-t", f"{Lin:.3f}", "-i", c["path"]])
             if c.get("has_audio"):
                 asrc = f"[{vi}:a]"
         elif c["type"] == "image":
-            vi = add_input(["-loop", "1", "-framerate", str(fps), "-t", f"{L:.3f}", "-i", c["path"]])
+            vi = add_input(["-loop", "1", "-framerate", str(fps), "-t", f"{Lin:.3f}", "-i", c["path"]])
         elif c["type"] == "title":
             png = render_png("title", c, W, H)
-            vi = add_input(["-loop", "1", "-framerate", str(fps), "-t", f"{L:.3f}", "-i", png])
+            vi = add_input(["-loop", "1", "-framerate", str(fps), "-t", f"{Lin:.3f}", "-i", png])
         else:
             raise ValueError(f"Unknown clip type in clip {i + 1}")
 
@@ -383,7 +432,7 @@ def build_render_command(ffmpeg, project, out_path, width, height, fps, crf,
         if c["type"] != "title" and c.get("caption", "").strip():
             png = render_png("caption", c, W, H)
             if png:
-                ci = add_input(["-loop", "1", "-framerate", str(fps), "-t", f"{L:.3f}", "-i", png])
+                ci = add_input(["-loop", "1", "-framerate", str(fps), "-t", f"{Lin:.3f}", "-i", png])
                 filters.append(chain + f"[vb{seg}]")
                 chain = f"[vb{seg}][{ci}:v]overlay=0:0:shortest=1"
         chain += ",format=yuv420p"
@@ -414,31 +463,12 @@ def build_render_command(ffmpeg, project, out_path, width, height, fps, crf,
     filters.append("".join(concat) + f"concat=n={seg}:v=1:a=1[vout][acat]")
 
     mix = ["[acat]"]
-    for j, a in enumerate(project["audio"]):
-        start = float(a.get("start", 0))
-        if start >= total - 0.05:
+    for j, a in enumerate(project["audio"] if include_audio_track else []):
+        parts = audio_item_parts(a, total)
+        if not parts:
             continue
-        avail = total - start
-        if a.get("loop"):
-            ai = add_input(["-stream_loop", "-1", "-i", a["path"]])
-            L = avail
-        else:
-            L = min(clip_len(a), avail)
-            if L < 0.05:
-                continue
-            ai = add_input(["-ss", f"{a['in']:.3f}", "-t", f"{L:.3f}", "-i", a["path"]])
-        vol = max(0, int(a.get("volume", 100))) / 100.0
-        ch = (f"[{ai}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-              f"volume={vol:.3f},atrim=0:{L:.3f},asetpts=PTS-STARTPTS")
-        fi = min(float(a.get("fade_in", 0) or 0), L / 2)
-        fo = min(float(a.get("fade_out", 0) or 0), L / 2)
-        if fi > 0:
-            ch += f",afade=t=in:st=0:d={fi:.3f}"
-        if fo > 0:
-            ch += f",afade=t=out:st={L - fo:.3f}:d={fo:.3f}"
-        if start > 0:
-            ch += f",adelay=delays={int(round(start * 1000))}:all=1"
-        filters.append(ch + f"[b{j}]")
+        ai = add_input(parts[0])
+        filters.append(parts[1].replace("{IN}", f"[{ai}:a]") + f"[b{j}]")
         mix.append(f"[b{j}]")
 
     if len(mix) > 1:
@@ -450,34 +480,113 @@ def build_render_command(ffmpeg, project, out_path, width, height, fps, crf,
 
     graph = ";".join(filters)
     args = [ffmpeg, "-y", "-hide_banner", "-nostdin"] + inputs
-    cmd_len = sum(len(a) + 3 for a in args) + len(graph)
-    if cmd_len > 24000 and script_dir:
-        # Very long projects can go past the Windows command-line limit (32,767
-        # characters), so the instructions go in a file instead. FFmpeg 7.1 and
-        # newer read it with "-/filter_complex"; older versions use
-        # "-filter_complex_script", which FFmpeg 8 removed.
-        script = os.path.join(script_dir, "filter_graph.txt")
-        with open(script, "w", encoding="utf-8") as f:
-            f.write(graph)
-        if ffmpeg_version(ffmpeg) >= (7, 1):
-            args += ["-/filter_complex", script]
-        else:
-            args += ["-filter_complex_script", script]
-    else:
-        args += ["-filter_complex", graph]
+    args += graph_args(ffmpeg, graph, args, script_dir, script_name)
     args += ["-map", "[vout]", "-map", aout,
-             "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-             "-t", f"{total:.3f}", "-progress", "pipe:1", "-nostats", out_path]
+             "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p"]
+    if intermediate:
+        # Parts of a big project: uncompressed sound so the joins are seamless.
+        args += ["-c:a", "pcm_s16le"]
+    else:
+        args += ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+    args += ["-t", f"{total:.3f}", "-progress", "pipe:1", "-nostats", out_path]
     return args, total
+
+
+# Projects bigger than this are made in parts, so any number of clips and sounds
+# works: FFmpeg only ever has a few files open at once.
+CLIPS_PER_PART = 30
+SOUNDS_PER_PART = 20
+
+
+def build_audio_mix_command(ffmpeg, items, total, out_wav, script_dir, script_name):
+    """Mixes a group of audio-track items into one full-length sound file."""
+    inputs, filters, mix = [], [f"anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp:"
+                                f"channel_layouts=stereo,atrim=0:{total:.3f}[base]"], ["[base]"]
+    n = 0
+    for j, a in enumerate(items):
+        parts = audio_item_parts(a, total)
+        if not parts:
+            continue
+        inputs += parts[0]
+        filters.append(parts[1].replace("{IN}", f"[{n}:a]") + f"[b{j}]")
+        mix.append(f"[b{j}]")
+        n += 1
+    if n == 0:
+        return None
+    filters.append("".join(mix) + f"amix=inputs={len(mix)}:duration=first:"
+                   "dropout_transition=0:normalize=0[aout]")
+    args = [ffmpeg, "-y", "-hide_banner", "-nostdin"] + inputs
+    args += graph_args(ffmpeg, ";".join(filters), args, script_dir, script_name)
+    args += ["-map", "[aout]", "-c:a", "pcm_f32le", "-t", f"{total:.3f}",
+             "-progress", "pipe:1", "-nostats", out_wav]
+    return args
+
+
+def plan_render(ffmpeg, project, out_path, width, height, fps, crf, preset, render_png,
+                work_dir):
+    """Returns (steps, total, temp_files). Each step is (args, seconds_of_media, weight, label).
+    Small projects are one step. Big ones are made in parts, then joined."""
+    clips, sounds = project["clips"], project["audio"]
+    if len(clips) <= CLIPS_PER_PART + 10 and len(sounds) <= SOUNDS_PER_PART:
+        args, total = build_render_command(ffmpeg, project, out_path, width, height, fps, crf,
+                                           preset, render_png, work_dir)
+        return [(args, total, total, "")], total, []
+    if not clips:
+        raise ValueError("The video timeline is empty. Import a video, picture or title first.")
+    steps, temps = [], []
+    groups = [clips[i:i + CLIPS_PER_PART] for i in range(0, len(clips), CLIPS_PER_PART)]
+    total = 0.0
+    seg_paths = []
+    for n, group in enumerate(groups):
+        seg = os.path.join(work_dir, f"part_{n:04d}.mkv")
+        args, length = build_render_command(
+            ffmpeg, {"clips": group, "audio": []}, seg, width, height, fps, crf, preset,
+            render_png, work_dir, include_audio_track=False, intermediate=True,
+            script_name=f"graph_part_{n:04d}.txt")
+        steps.append((args, length, length, f"video part {n + 1} of {len(groups)}"))
+        seg_paths.append(seg)
+        temps.append(seg)
+        total += length
+    mixes = []
+    sgroups = [sounds[i:i + SOUNDS_PER_PART] for i in range(0, len(sounds), SOUNDS_PER_PART)]
+    for n, group in enumerate(sgroups):
+        wav = os.path.join(work_dir, f"sound_{n:04d}.wav")
+        args = build_audio_mix_command(ffmpeg, group, total, wav, work_dir,
+                                       f"graph_sound_{n:04d}.txt")
+        if args:
+            steps.append((args, total, total * 0.05, f"sound part {n + 1} of {len(sgroups)}"))
+            mixes.append(wav)
+            temps.append(wav)
+    lst = os.path.join(work_dir, "parts.txt")
+    with open(lst, "w", encoding="utf-8") as f:
+        for p in seg_paths:
+            f.write("file '" + p.replace("\\", "/").replace("'", "'\\''") + "'\n")
+    temps.append(lst)
+    args = [ffmpeg, "-y", "-hide_banner", "-nostdin", "-f", "concat", "-safe", "0", "-i", lst]
+    for w in mixes:
+        args += ["-i", w]
+    if mixes:
+        labels = "".join(f"[{i}:a]" for i in range(len(mixes) + 1))
+        args += ["-filter_complex", labels + f"amix=inputs={len(mixes) + 1}:duration=first:"
+                 "dropout_transition=0:normalize=0[aout]", "-map", "0:v", "-map", "[aout]"]
+    else:
+        args += ["-map", "0:v", "-map", "0:a"]
+    args += ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+             "-t", f"{total:.3f}", "-progress", "pipe:1", "-nostats", out_path]
+    steps.append((args, total, total * 0.05, "joining the parts"))
+    return steps, total, temps
 
 
 class RenderJob(threading.Thread):
     """Runs FFmpeg in the background and tracks progress."""
 
-    def __init__(self, args, total, log_path):
+    def __init__(self, steps, log_path, total=None):
         super().__init__(daemon=True)
-        self.args, self.total, self.log_path = args, max(total, 0.01), log_path
+        if steps and isinstance(steps[0], str):  # a single command
+            steps = [(steps, total, total, "")]
+        self.steps, self.log_path = steps, log_path
+        self.weights = sum(max(w, 0.01) for _, _, w, _ in steps)
+        self.label = ""
         self.progress = 0.0
         self.done = False
         self.ok = False
@@ -487,21 +596,30 @@ class RenderJob(threading.Thread):
 
     def run(self):
         try:
-            with open(self.log_path, "w", encoding="utf-8", errors="replace") as log:
-                self.proc = subprocess.Popen(self.args, stdout=subprocess.PIPE, stderr=log,
-                                             stdin=subprocess.DEVNULL, text=True,
-                                             encoding="utf-8", errors="replace",
-                                             **_popen_kwargs())
-                for line in self.proc.stdout:
-                    line = line.strip()
-                    if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
-                        try:
-                            self.progress = min(1.0, int(line.split("=", 1)[1]) / 1e6 / self.total)
-                        except ValueError:
-                            pass
-                    elif line == "progress=end":
-                        self.progress = 1.0
-                rc = self.proc.wait()
+            done_w, rc = 0.0, 0
+            for args, seconds, weight, label in self.steps:
+                if self.cancelled:
+                    break
+                self.label = label
+                weight, seconds = max(weight, 0.01), max(seconds or 0.01, 0.01)
+                with open(self.log_path, "w", encoding="utf-8", errors="replace") as log:
+                    self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=log,
+                                                 stdin=subprocess.DEVNULL, text=True,
+                                                 encoding="utf-8", errors="replace",
+                                                 **_popen_kwargs())
+                    for line in self.proc.stdout:
+                        line = line.strip()
+                        if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                            try:
+                                part = min(1.0, int(line.split("=", 1)[1]) / 1e6 / seconds)
+                                self.progress = (done_w + part * weight) / self.weights
+                            except ValueError:
+                                pass
+                    rc = self.proc.wait()
+                if rc != 0:
+                    break
+                done_w += weight
+                self.progress = done_w / self.weights
             self.ok = (rc == 0 and not self.cancelled)
             if not self.ok and not self.cancelled:
                 try:
@@ -1820,14 +1938,18 @@ class MainFrame(wx.Frame):
         self.pause_player()
         if self.player and self.loaded_path == out_path:
             self.player.Stop()
+        work = tempfile.mkdtemp(prefix="render_", dir=self.tmpdir)
         try:
-            args, total = build_render_command(self.ffmpeg, self.project, out_path, w, h, fps,
-                                               crf, preset, self.render_png, self.tmpdir)
+            with wx.BusyCursor():
+                steps, total, temps = plan_render(self.ffmpeg, self.project, out_path, w, h, fps,
+                                                  crf, preset, self.render_png, work)
         except Exception as e:
+            shutil.rmtree(work, ignore_errors=True)
             wx.MessageBox(str(e), APP_NAME, wx.OK | wx.ICON_WARNING, self)
             return
         log = os.path.join(self.tmpdir, "ffmpeg_log.txt")
-        self.job = RenderJob(args, total, log)
+        self.job = RenderJob(steps, log)
+        self._render_work = work
         self.job.start()
         self._last_spoken_pct = -1
         dlg = wx.ProgressDialog(label, f"{label}, 0 percent", 100, self,
@@ -1836,7 +1958,8 @@ class MainFrame(wx.Frame):
         self.say(f"{label}. Press Escape to cancel.")
         while not self.job.done:
             pct = int(self.job.progress * 100)
-            keep_going, _ = dlg.Update(min(pct, 99), f"{label}, {pct} percent")
+            part = f", {self.job.label}" if self.job.label else ""
+            keep_going, _ = dlg.Update(min(pct, 99), f"{label}, {pct} percent{part}")
             if not keep_going:
                 self.job.cancel()
             if not quiet and pct // 10 != self._last_spoken_pct // 10 and pct > 0:
@@ -1846,6 +1969,7 @@ class MainFrame(wx.Frame):
             wx.GetApp().Yield(True)
         dlg.Destroy()
         job, self.job = self.job, None
+        shutil.rmtree(getattr(self, "_render_work", ""), ignore_errors=True)
         if job.cancelled:
             self.say("Cancelled.")
             try:
