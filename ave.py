@@ -33,7 +33,7 @@ except ImportError:
     raise
 
 APP_NAME = "Accessible Video Editor"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 PROJECT_EXT = ".avep"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".heic"}
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -95,6 +95,25 @@ def fmt_time(t):
     return f"{m}:{s:04.1f}"
 
 
+def say_precise(t):
+    """Spoken form to the millisecond, e.g. '7.033 seconds' or '1 minute 7.033 seconds'."""
+    t = max(0.0, round(float(t), 3))
+    m = int(t // 60)
+    s = round(t - m * 60, 3)
+    s_txt = f"{s:.3f}".rstrip("0").rstrip(".") if s else "0"
+    out = f"{s_txt} seconds"
+    if m:
+        out = f"{m} minute{'s' if m != 1 else ''} " + out
+    return out
+
+
+def fmt_precise(t):
+    """Written form to the millisecond, e.g. 0:07.033"""
+    t = max(0.0, round(float(t), 3))
+    m = int(t // 60)
+    return f"{m}:{t - m * 60:06.3f}"
+
+
 def say_time(t):
     """Spoken form, e.g. '1 minute 5.2 seconds'."""
     t = max(0.0, round(float(t), 1))
@@ -148,7 +167,7 @@ def probe_media(ffmpeg, path):
     """Reads duration, streams and size using 'ffmpeg -i' (no ffprobe needed)."""
     ext = os.path.splitext(path)[1].lower()
     info = {"duration": 0.0, "has_video": False, "has_audio": False,
-            "width": 0, "height": 0, "is_image": ext in IMAGE_EXTS}
+            "width": 0, "height": 0, "fps": 30.0, "is_image": ext in IMAGE_EXTS}
     r = subprocess.run([ffmpeg, "-hide_banner", "-i", path], capture_output=True,
                        text=True, encoding="utf-8", errors="replace", **_popen_kwargs())
     err = r.stderr or ""
@@ -164,6 +183,14 @@ def probe_media(ffmpeg, path):
                 m2 = re.search(r"\b(\d{2,5})x(\d{2,5})\b", line)
                 if m2:
                     info["width"], info["height"] = int(m2.group(1)), int(m2.group(2))
+                m3 = re.search(r"([\d.]+) fps", line) or re.search(r"([\d.]+) tbr", line)
+                if m3:
+                    try:
+                        fps = float(m3.group(1))
+                        if 1 <= fps <= 240:
+                            info["fps"] = fps
+                    except ValueError:
+                        pass
         elif re.search(r"Stream #\d+:\d+.*?: Audio:", line):
             info["has_audio"] = True
     if re.search(r"rotation of -?(90|270)(\.0+)? degrees", err):
@@ -240,7 +267,8 @@ def make_video_clip(path, info):
     c = _base_clip()
     c.update({"type": "video", "path": path, "in": 0.0, "out": info["duration"],
               "source_duration": info["duration"], "has_audio": info["has_audio"],
-              "width": info["width"], "height": info["height"]})
+              "width": info["width"], "height": info["height"],
+              "fps": info.get("fps", 30.0)})
     return c
 
 
@@ -829,7 +857,11 @@ Listening and trimming (in either list)
   Ctrl+Left / Ctrl+Right     a tenth of a second (fine adjust)
   [             Jump to the start of the item
   ]             Jump to 3 seconds before the end
-  P             Say the play position
+  Comma / Period   Step one frame back or forward (pauses; says the exact time and frame)
+  Shift+Space   Listen to 1 second from here, then come back to the same spot
+  Ctrl+G        Go to an exact time you type, such as 7 or 0:07.250
+  Ctrl+K        Remove a section in one step, for example from 7 to 9 seconds
+  P             Say the exact position (time in the original file, frame number, timeline time)
   I             Set the start (in point) to the current position
   O             Set the end (out point) to the current position
   S             Split the clip in two at the current position
@@ -854,7 +886,12 @@ Previewing and exporting
 Files
   Ctrl+N new project, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as.
 
-Times can be typed as seconds (75 or 75.5) or minutes and seconds (1:15.5).
+Times can be typed as seconds (75 or 75.5) or minutes and seconds (1:15.5),
+down to the millisecond (0:07.033). While you work on a clip, positions are times in the
+original video file, so 9 seconds stays 9 seconds even after you split.
+
+Splitting example: to cut out 7 to 9 seconds, go to 7 and press S, go to 9 and press S,
+then press Up Arrow to the middle part and press Delete. Or just press Ctrl+K and type 7 and 9.
 """
 
 
@@ -878,6 +915,7 @@ class MainFrame(wx.Frame):
         self._last_spoken_pct = -1
         self.last_play_started = None
         self._load_path = None
+        self.snippet = None  # (return_to, stop_at) while a short listen plays
 
         panel = wx.Panel(self)
         vs = wx.BoxSizer(wx.VERTICAL)
@@ -974,6 +1012,11 @@ class MainFrame(wx.Frame):
         add(m, "Set &in point here (I)", lambda e: self.mark_in())
         add(m, "Set o&ut point here (O)", lambda e: self.mark_out())
         add(m, "Spli&t clip here (S)", lambda e: self.split_clip())
+        add(m, "Step one frame back (comma)", lambda e: self.step_frame(self.last_list, -1))
+        add(m, "Step one frame forward (period)", lambda e: self.step_frame(self.last_list, 1))
+        add(m, "Listen to 1 second from here (Shift+Space)", lambda e: self.play_snippet(self.last_list))
+        add(m, "&Go to exact time...\tCtrl+G", lambda e: self.go_to_time())
+        add(m, "&Remove a section (for example 7 to 9 seconds)...\tCtrl+K", lambda e: self.remove_section())
         m.AppendSeparator()
         add(m, "Preview project from selected &clip\tF5", lambda e: self.preview_from_selected())
         add(m, "Preview project from &beginning\tCtrl+F5", lambda e: self.preview_from(0.0))
@@ -999,7 +1042,8 @@ class MainFrame(wx.Frame):
         if c["type"] == "video":
             name = os.path.basename(c["path"])
             text = f"{i + 1}. {name}, {say_time(L)}, at {fmt_time(start)}"
-            text += f", source {fmt_time(c['in'])} to {fmt_time(c['out'])}"
+            fi = fmt_time if all(abs(x * 10 - round(x * 10)) < 0.01 for x in (c["in"], c["out"])) else fmt_precise
+            text += f", source {fi(c['in'])} to {fi(c['out'])}"
         elif c["type"] == "image":
             text = f"{i + 1}. Picture {os.path.basename(c['path'])}, {say_time(L)}, at {fmt_time(start)}"
         else:
@@ -1145,8 +1189,14 @@ class MainFrame(wx.Frame):
         if alt:
             evt.Skip()
             return
+        if key == wx.WXK_SPACE and shift and not ctrl:
+            self.play_snippet(kind)
+            return
         if key == wx.WXK_SPACE and not ctrl:
             self.toggle_play(kind)
+            return
+        if key in (44, 46, wx.WXK_NUMPAD_DECIMAL) and not ctrl:  # comma / period
+            self.step_frame(kind, -1 if key == 44 else 1)
             return
         if key == wx.WXK_ESCAPE:
             self.stop_playback()
@@ -1228,6 +1278,12 @@ class MainFrame(wx.Frame):
     def on_timer(self, evt):
         if self.job is not None:
             return
+        if self.snippet and self.ctx and self.is_playing():
+            if self.player.Tell() / 1000.0 >= self.snippet[1]:
+                self.player.Pause()
+                self.player.Seek(int(self.snippet[0] * 1000))
+                self.snippet = None
+                return
         if self.ctx and self.is_playing() and self.ctx.get("hi") is not None:
             pos = self.player.Tell() / 1000.0
             if pos >= self.ctx["hi"] - 0.03:
@@ -1332,6 +1388,161 @@ class MainFrame(wx.Frame):
         self.load_ctx(ctx, max(ctx["lo"], hi - 3), True)
         self.say("3 seconds before the end.")
 
+    def frame_length(self, kind):
+        if kind == "clip" and self.ctx and self.ctx["kind"] == "clip":
+            fps = self.project["clips"][self.ctx["index"]].get("fps", 30.0) or 30.0
+            return 1.0 / fps
+        return 0.05
+
+    def step_frame(self, kind, direction):
+        """Moves exactly one frame (or 50 ms for sound) and pauses."""
+        if not self.player_ready():
+            return
+        r = self.ensure_ctx(kind)
+        if r is None:
+            return
+        if r is not True:
+            self.load_ctx(r, r["lo"], False)
+            self.say(f"Ready at {say_precise(r['lo'])}. Press period to step forward.")
+            return
+        if self.ctx["kind"] == "preview":
+            step = 1 / 30.0
+        else:
+            step = self.frame_length(self.ctx["kind"])
+        self.pause_player()
+        pos = self.player_pos() + direction * step
+        lo, hi = self.ctx["lo"], self.ctx.get("hi")
+        pos = max(lo, pos if hi is None else min(pos, hi))
+        # snap to the frame grid so repeated steps don't drift
+        pos = round(pos / step) * step
+        self.player.Seek(int(round(pos * 1000)))
+        self._precise_pos = pos
+        if self.ctx["kind"] == "clip":
+            fps = 1.0 / step
+            self.say(f"{say_precise(pos)}, frame {int(round(pos * fps))}")
+        else:
+            self.say(say_precise(pos))
+
+    def play_snippet(self, kind):
+        """Plays 1 second from the current spot, then goes back to it."""
+        if not self.player_ready():
+            return
+        r = self.ensure_ctx(kind)
+        if r is None:
+            return
+        ctx = self.ctx if r is True else r
+        pos = self.player_pos() if r is True else ctx["lo"]
+        end = pos + 1.0
+        if ctx.get("hi") is not None:
+            end = min(end, ctx["hi"])
+        self.snippet = (pos, end)
+        self.load_ctx(ctx, pos, True)
+
+    def go_to_time(self):
+        kind, idx = self.selected()
+        if idx is None:
+            self.say("The list is empty.")
+            return
+        if not self.player_ready():
+            return
+        r = self.ensure_ctx(kind)
+        if r is None:
+            return
+        ctx = self.ctx if r is True else r
+        if ctx["kind"] == "preview":
+            label = "Go to timeline time (seconds or m:ss.sss):"
+        else:
+            label = "Go to this time in the original file (seconds or m:ss.sss):"
+        cur = self.player_pos() if r is True else ctx["lo"]
+        dlg = FormDialog(self, "Go to time", [{"key": "t", "label": label, "kind": "time",
+                                               "value": cur}])
+        dlg.controls["t"].SetValue(fmt_precise(cur))
+        dlg.controls["t"].SelectAll()
+        ok = dlg.ShowModal() == wx.ID_OK
+        t = dlg.values.get("t") if ok else None
+        dlg.Destroy()
+        self.focus_list(kind)
+        if t is None:
+            return
+        lo, hi = ctx["lo"], ctx.get("hi")
+        if t < lo - 0.0005 or (hi is not None and t > hi + 0.0005):
+            self.say(f"That time is outside this item, which runs from {say_precise(lo)} to "
+                     f"{say_precise(hi if hi is not None else lo)}.")
+            return
+        self.pause_player()
+        self.load_ctx(ctx, t, False)
+        self.say(f"At {say_precise(t)}. Press S to split here, or Shift+Space to listen.")
+
+    def remove_section(self):
+        """Cuts out a stretch of a clip (for example 7 to 9 seconds) in one step."""
+        kind, idx = self.selected()
+        if idx is None:
+            self.say("The list is empty.")
+            return
+        items = self.items(kind)
+        item = items[idx]
+        if kind == "clip" and item["type"] != "video":
+            self.say("Remove section works on video clips and sounds. For pictures and titles, "
+                     "press Enter to change how long they show.")
+            return
+        self.pause_player()
+        start_default = item["in"]
+        if self.ctx and self.ctx["kind"] == kind and self.ctx["index"] == idx:
+            start_default = self.player_pos()
+        fields = [
+            {"key": "a", "label": "Remove from (time in the original file):", "kind": "time",
+             "value": start_default},
+            {"key": "b", "label": "Remove up to (time in the original file):", "kind": "time",
+             "value": min(item["out"], start_default + 1)},
+        ]
+        intro = (f"This item uses the original file from {fmt_precise(item['in'])} to "
+                 f"{fmt_precise(item['out'])}. Type the stretch to cut out. "
+                 "Times like 7, 9.5 or 1:07.250 all work.")
+        dlg = FormDialog(self, "Remove a section", fields, intro)
+        for k in ("a", "b"):
+            dlg.controls[k].SetValue(fmt_precise(fields[0 if k == "a" else 1]["value"]))
+        ok = dlg.ShowModal() == wx.ID_OK
+        v = dlg.values if ok else None
+        dlg.Destroy()
+        self.focus_list(kind)
+        if not v:
+            return
+        a, b = max(v["a"], item["in"]), min(v["b"], item["out"])
+        if b - a < 0.001:
+            self.say("The end must be after the start, and inside this item.")
+            return
+        if a <= item["in"] + 0.001 and b >= item["out"] - 0.001:
+            self.say("That is the whole item. Press Delete if you want to remove all of it.")
+            return
+        self.snapshot()
+        self.ctx = None
+        if a <= item["in"] + 0.001:
+            item["in"] = round(b, 3)
+            msg = f"Removed the start. Item {idx + 1} now begins at {fmt_precise(b)}."
+            sel = idx
+        elif b >= item["out"] - 0.001:
+            item["out"] = round(a, 3)
+            msg = f"Removed the end. Item {idx + 1} now ends at {fmt_precise(a)}."
+            sel = idx
+        else:
+            second = copy.deepcopy(item)
+            item["out"] = round(a, 3)
+            second["in"] = round(b, 3)
+            item["fade_out"] = 0.0
+            second["fade_in"] = 0.0
+            if kind == "audio":
+                item["loop"] = second["loop"] = False
+                second["start"] = round(item["start"] + clip_len(item), 3)
+            items.insert(idx + 1, second)
+            msg = (f"Removed {fmt_precise(a)} to {fmt_precise(b)}. Item {idx + 1} is now "
+                   f"{say_time(clip_len(item))}, and item {idx + 2} is {say_time(clip_len(second))}.")
+            sel = idx + 1
+        if kind == "clip":
+            self.refresh_lists(clip_sel=sel)
+        else:
+            self.refresh_lists(audio_sel=sel)
+        self.say(msg)
+
     def position_text(self, short=False, override=None):
         if not self.ctx:
             return "Nothing is playing."
@@ -1343,14 +1554,16 @@ class MainFrame(wx.Frame):
             return f"{say_time(pos)} of {say_time(total)}{extra}"
         into = pos - self.ctx["lo"]
         if short:
-            return f"{say_time(into)}"
+            return say_time(pos)
         if self.ctx["kind"] == "clip":
             start = clip_starts(self.project)[self.ctx["index"]]
-            return (f"{say_time(into)} into the clip. Timeline {fmt_time(start + into)}. "
-                    f"Source file {fmt_time(pos)}.")
+            c = self.project["clips"][self.ctx["index"]]
+            frame = int(round(pos * c.get("fps", 30.0)))
+            return (f"{say_precise(pos)} in the video file, frame {frame}. "
+                    f"{say_time(into)} into this clip. Timeline {fmt_time(start + into)}.")
         a = self.project["audio"][self.ctx["index"]]
-        return (f"{say_time(into)} into the sound. Timeline {fmt_time(a['start'] + into)}. "
-                f"Source file {fmt_time(pos)}.")
+        return (f"{say_precise(pos)} in the sound file. {say_time(into)} into this item. "
+                f"Timeline {fmt_time(a['start'] + into)}.")
 
     def speak_position(self):
         self.say(self.position_text())
@@ -1404,7 +1617,7 @@ class MainFrame(wx.Frame):
         item["in"] = round(pos, 3)
         self.ctx["lo"] = item["in"]
         self.refresh_lists()
-        self.say(f"Start set at {fmt_time(pos)}. Now {say_time(clip_len(item))} long.")
+        self.say(f"Start set at {say_precise(pos)}. Now {say_time(clip_len(item))} long.")
 
     def mark_out(self):
         r = self.need_ctx_on_selection()
@@ -1423,7 +1636,7 @@ class MainFrame(wx.Frame):
         self.ctx["hi"] = item["out"]
         self.pause_player()
         self.refresh_lists()
-        self.say(f"End set at {fmt_time(pos)}. Now {say_time(clip_len(item))} long.")
+        self.say(f"End set at {say_precise(pos)}. Now {say_time(clip_len(item))} long.")
 
     def split_clip(self):
         r = self.need_ctx_on_selection()
@@ -1453,7 +1666,7 @@ class MainFrame(wx.Frame):
             self.refresh_lists(clip_sel=idx + 1)
         else:
             self.refresh_lists(audio_sel=idx + 1)
-        self.say(f"Split. First part {say_time(clip_len(item))}. Now on the second part, "
+        self.say(f"Split at {say_precise(pos)}. Item {idx + 1} is {say_time(clip_len(item))}. Now on item {idx + 2}, "
                  f"{say_time(clip_len(second))}. Press Space to keep playing.")
 
     # ----- preview -----------------------------------------------------
